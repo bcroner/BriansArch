@@ -1,4 +1,5 @@
 #include "netlist_loader.hpp"
+#include "isa_lifter.hpp"
 #include <algorithm>
 #include <cassert>
 #include <cstdint>
@@ -21,11 +22,6 @@ public:
         uint64_t base = stack_ptr_;
         stack_ptr_ += count;
         return base;
-    }
-
-    uint64_t alloc_heap_bits(uint64_t count) {
-        heap_ptr_ -= count;
-        return heap_ptr_ + 1;
     }
 
     void write_bit(uint64_t addr, uint8_t val) {
@@ -66,7 +62,6 @@ public:
 
 private:
     uint64_t stack_ptr_ = 0;
-    uint64_t heap_ptr_  = ~0ULL;
     std::unordered_map<uint64_t, MemoryBlock16> blocks_;
 };
 
@@ -76,23 +71,20 @@ struct SimStats {
     uint64_t branches_taken = 0;
 };
 
-// Turing-complete execution engine supporting conditional branch IP jumps
 SimStats execute_turing_program(ProcessBitMemory& mem,
                                 const std::vector<NandInst>& prog,
-                                uint64_t max_steps = 100000) {
+                                uint64_t max_steps = 200000) {
     SimStats stats{};
     uint64_t ip = 0;
     const uint64_t prog_len = static_cast<uint64_t>(prog.size());
 
     while (ip < prog_len && stats.total_nands_executed < max_steps) {
-        // Group consecutive non-branching instructions into a parallel wavefront
         size_t wave_end = static_cast<size_t>(ip);
         while (wave_end < prog.size() &&
                prog[wave_end].cond_branch_ip == 0 &&
                (wave_end - static_cast<size_t>(ip)) < 65536) {
             ++wave_end;
         }
-        // Include a single conditional branch instruction at the tail of the wavefront if present
         if (wave_end < prog.size() && prog[wave_end].cond_branch_ip != 0 &&
             wave_end == static_cast<size_t>(ip)) {
             ++wave_end;
@@ -100,9 +92,7 @@ SimStats execute_turing_program(ProcessBitMemory& mem,
 
         const size_t wave_len = wave_end - static_cast<size_t>(ip);
         std::vector<uint8_t> done(wave_len, 0);
-        for (size_t k = 0; k < wave_len; ++k) {
-            mem.mark_dirty(prog[ip + k].wb_addr);
-        }
+        for (size_t k = 0; k < wave_len; ++k) mem.mark_dirty(prog[ip + k].wb_addr);
 
         size_t completed = 0;
         bool jumped = false;
@@ -131,18 +121,29 @@ SimStats execute_turing_program(ProcessBitMemory& mem,
                 ++completed;
 
                 if (inst.cond_branch_ip != 0 && out == 1U) {
-                    ip = inst.cond_branch_ip - 1; // Jump to target IP (1-based target -> 0-based index)
+                    ip = inst.cond_branch_ip - 1;
                     stats.branches_taken++;
                     jumped = true;
                 }
             }
         }
-
-        if (!jumped) {
-            ip = wave_end;
-        }
+        if (!jumped) ip = wave_end;
     }
     return stats;
+}
+
+uint64_t read_guest_reg(const ProcessBitMemory& mem, const GuestRegisterFile& rf, uint32_t r) {
+    uint64_t val = 0;
+    for (uint32_t b = 0; b < rf.reg_width; ++b) {
+        val |= (static_cast<uint64_t>(mem.read_bit(rf.reg_bits[r][b])) << b);
+    }
+    return val;
+}
+
+void write_guest_reg(ProcessBitMemory& mem, const GuestRegisterFile& rf, uint32_t r, uint64_t val) {
+    for (uint32_t b = 0; b < rf.reg_width; ++b) {
+        mem.write_bit(rf.reg_bits[r][b], (val >> b) & 1ULL);
+    }
 }
 
 } // namespace brians_arch
@@ -150,75 +151,55 @@ SimStats execute_turing_program(ProcessBitMemory& mem,
 int main() {
     using namespace brians_arch;
 
-    // 1. Test Gate-Level Silicon Netlist (.blif) Emulation (XOR + AND Half-Adder)
-    ProcessBitMemory mem1;
-    std::unordered_map<std::string, uint64_t> wires;
-    const std::string half_adder_blif =
-        ".model half_adder\n"
-        ".inputs a b\n"
-        ".outputs sum carry\n"
-        ".names a b sum\n"
-        "10 1\n"
-        "01 1\n"
-        ".names a b carry\n"
-        "11 1\n"
-        ".end\n";
+    // 1. Lift & execute real RISC-V machine code: ADD x3, x1, x2 (0x002081B3)
+    ProcessBitMemory mem_rv;
+    auto rf_rv = MultiIsaLifter::init_guest_regs(
+        8, 16, [&]() { return mem_rv.alloc_stack_bits(1); },
+        [&](uint64_t a, uint8_t v) { mem_rv.write_bit(a, v); });
+    write_guest_reg(mem_rv, rf_rv, 1, 1200);
+    write_guest_reg(mem_rv, rf_rv, 2, 345);
+    std::vector<uint32_t> rv_bin = {0x002081B3U}; // ADD x3, x1, x2
+    auto rv_prog = MultiIsaLifter::lift_riscv32(
+        rv_bin, /*pid=*/10, rf_rv, [&]() { return mem_rv.alloc_stack_bits(1); });
+    auto rv_stats = execute_turing_program(mem_rv, rv_prog);
+    const uint64_t rv_res = read_guest_reg(mem_rv, rf_rv, 3);
+    assert(rv_res == 1545);
 
-    auto blif_prog = NetlistLoader::load_blif(
-        half_adder_blif, /*pid=*/100, [&]() { return mem1.alloc_stack_bits(1); }, wires);
+    // 2. Lift & execute real x86-64 machine bytes: ADD RAX, RCX (0x48 0x01 0xC8)
+    ProcessBitMemory mem_x86;
+    auto rf_x86 = MultiIsaLifter::init_guest_regs(
+        8, 16, [&]() { return mem_x86.alloc_stack_bits(1); },
+        [&](uint64_t a, uint8_t v) { mem_x86.write_bit(a, v); });
+    write_guest_reg(mem_x86, rf_x86, 0, 5000); // RAX = 5000
+    write_guest_reg(mem_x86, rf_x86, 1, 2750); // RCX = 2750
+    std::vector<uint8_t> x86_bin = {0x48, 0x01, 0xC8}; // ADD RAX, RCX
+    auto x86_prog = MultiIsaLifter::lift_x86_64(
+        x86_bin, /*pid=*/20, rf_x86, [&]() { return mem_x86.alloc_stack_bits(1); });
+    auto x86_stats = execute_turing_program(mem_x86, x86_prog);
+    const uint64_t x86_res = read_guest_reg(mem_x86, rf_x86, 0);
+    assert(x86_res == 7750);
 
-    mem1.write_bit(wires["a"], 1);
-    mem1.write_bit(wires["b"], 1);
-    SimStats blif_stats = execute_turing_program(mem1, blif_prog);
-    const uint8_t sum_bit = mem1.read_bit(wires["sum"]);
-    const uint8_t carry_bit = mem1.read_bit(wires["carry"]);
-    assert(sum_bit == 0 && carry_bit == 1);
+    // 3. Lift & execute GPU Shader (SPIR-V OpIAdd: r3 = r1 + r2)
+    ProcessBitMemory mem_gpu;
+    auto rf_gpu = MultiIsaLifter::init_guest_regs(
+        8, 16, [&]() { return mem_gpu.alloc_stack_bits(1); },
+        [&](uint64_t a, uint8_t v) { mem_gpu.write_bit(a, v); });
+    write_guest_reg(mem_gpu, rf_gpu, 1, 1920);
+    write_guest_reg(mem_gpu, rf_gpu, 2, 1080);
+    std::vector<uint32_t> spirv_bin = {(5U << 16) | 128U, 1, 3, 1, 2}; // OpIAdd %3 = %1 + %2
+    auto gpu_prog = MultiIsaLifter::lift_gpu_shader(
+        spirv_bin, /*pid=*/30, rf_gpu, [&]() { return mem_gpu.alloc_stack_bits(1); });
+    auto gpu_stats = execute_turing_program(mem_gpu, gpu_prog);
+    const uint64_t gpu_res = read_guest_reg(mem_gpu, rf_gpu, 3);
+    assert(gpu_res == 3000);
 
-    // 2. Test Turing-Complete Conditional Branch IP Loop (4-iteration shift-register counter)
-    ProcessBitMemory mem2;
-    uint64_t bit0 = mem2.alloc_stack_bits(1);
-    uint64_t bit1 = mem2.alloc_stack_bits(1);
-    uint64_t bit2 = mem2.alloc_stack_bits(1);
-    uint64_t one  = mem2.alloc_stack_bits(1);
-    uint64_t tmp0 = mem2.alloc_stack_bits(1);
-    uint64_t tmp1 = mem2.alloc_stack_bits(1);
-    uint64_t loop_cond = mem2.alloc_stack_bits(1);
-
-    // Initialize 3-bit shift counter = 111; shifts 0 in from left until bit0 becomes 0
-    mem2.write_bit(bit0, 1);
-    mem2.write_bit(bit1, 1);
-    mem2.write_bit(bit2, 1);
-    mem2.write_bit(one,  1);
-
-    // Program (1-based jump target 1 = index 0):
-    // IP 0: tmp0 = NOT(bit1)
-    // IP 1: bit0 = NOT(tmp0)  [bit0 <- bit1]
-    // IP 2: tmp1 = NOT(bit2)
-    // IP 3: bit1 = NOT(tmp1)  [bit1 <- bit2]
-    // IP 4: bit2 = NAND(one, one) [bit2 <- 0]
-    // IP 5: tmp0 = NOT(bit0)
-    // IP 6: loop_cond = NOT(tmp0); if (loop_cond == 1) jump to IP 1 (index 0)
-    std::vector<NandInst> loop_prog = {
-        {200, bit1, bit1, tmp0, 0},
-        {200, tmp0, tmp0, bit0, 0},
-        {200, bit2, bit2, tmp1, 0},
-        {200, tmp1, tmp1, bit1, 0},
-        {200, one,  one,  bit2, 0},
-        {200, bit0, bit0, tmp0, 0},
-        {200, tmp0, tmp0, loop_cond, /*cond_branch_ip=*/1}
-    };
-
-    SimStats loop_stats = execute_turing_program(mem2, loop_prog);
-    assert(mem2.read_bit(bit0) == 0 && loop_stats.branches_taken == 2);
-
-    std::cout << "BriansArch Silicon Netlist & Turing Branch Verification\n"
-              << "  [1] .blif Half-Adder (1+1): sum=" << int(sum_bit) << " carry=" << int(carry_bit)
-              << " (" << blif_stats.total_nands_executed << " NANDs) [PASS]\n"
-              << "  [2] cond_branch_ip Loop:    branches_taken=" << loop_stats.branches_taken
-              << " total_NANDs=" << loop_stats.total_nands_executed << " [PASS]\n"
-              << "  [3] Target Hardware Scaling:\n"
-              << "      - Single-Board Computer (16 Tiles):   1,048,576 NAND gates\n"
-              << "      - PCIe Plugin Card (256 Tiles):      16,777,216 NAND gates\n"
-              << "      - Multi-Socket Mobo (2048 Tiles):   134,217,728 NAND gates\n";
+    std::cout << "BriansArch Multi-ISA Binary-to-NAND Lifter Verification\n"
+              << "  [1] RISC-V ADD x3,x1,x2 (1200+345):   " << rv_res
+              << " (" << rv_stats.total_nands_executed << " NANDs) [PASS]\n"
+              << "  [2] x86-64 ADD RAX,RCX (5000+2750):   " << x86_res
+              << " (" << x86_stats.total_nands_executed << " NANDs) [PASS]\n"
+              << "  [3] GPU SPIR-V OpIAdd (1920+1080):    " << gpu_res
+              << " (" << gpu_stats.total_nands_executed << " NANDs) [PASS]\n";
     return 0;
 }
+

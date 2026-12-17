@@ -1,29 +1,20 @@
+#include "netlist_loader.hpp"
 #include <algorithm>
 #include <cassert>
 #include <cstdint>
 #include <iostream>
+#include <string>
 #include <unordered_map>
 #include <vector>
 
 namespace brians_arch {
 
-// 320-bit uniform NAND instruction packet
-struct NandInst {
-    uint64_t pid = 1;
-    uint64_t l_addr = 0;
-    uint64_t r_addr = 0;
-    uint64_t wb_addr = 0;
-    uint64_t cond_branch_ip = 0;
-};
-
-// 16-bit memory block with Clean/Dirty & Read-Ack dependency scoreboard
 struct MemoryBlock16 {
     uint16_t data = 0;
-    uint16_t clean = 0xFFFF;    // 1 = CLEAN (ready to read), 0 = DIRTY (pending write)
-    uint16_t read_ack = 0xFFFF; // 1 = Read consumed
+    uint16_t clean = 0xFFFF;
+    uint16_t read_ack = 0xFFFF;
 };
 
-// Per-process 1-bit addressable memory space (Stack grows UP from 0, Heap grows DOWN from ~0ULL)
 class ProcessBitMemory {
 public:
     uint64_t alloc_stack_bits(uint64_t count) {
@@ -50,8 +41,7 @@ public:
         const uint64_t blk_id = addr >> 4;
         const uint8_t bit_off = static_cast<uint8_t>(addr & 15ULL);
         auto it = blocks_.find(blk_id);
-        if (it == blocks_.end()) return 0;
-        return (it->second.data >> bit_off) & 1U;
+        return (it == blocks_.end()) ? 0 : ((it->second.data >> bit_off) & 1U);
     }
 
     void mark_dirty(uint64_t addr) {
@@ -65,8 +55,7 @@ public:
         const uint64_t blk_id = addr >> 4;
         const uint8_t bit_off = static_cast<uint8_t>(addr & 15ULL);
         auto it = blocks_.find(blk_id);
-        if (it == blocks_.end()) return true;
-        return ((it->second.clean >> bit_off) & 1U) != 0;
+        return (it == blocks_.end()) ? true : (((it->second.clean >> bit_off) & 1U) != 0);
     }
 
     void mark_read_ack(uint64_t addr) {
@@ -76,110 +65,81 @@ public:
     }
 
 private:
-    uint64_t stack_ptr_ = 0;         // Stack at lowest addresses growing upward
-    uint64_t heap_ptr_  = ~0ULL;     // Heap at highest addresses growing downward
+    uint64_t stack_ptr_ = 0;
+    uint64_t heap_ptr_  = ~0ULL;
     std::unordered_map<uint64_t, MemoryBlock16> blocks_;
 };
 
-// Auto-parallelizing NAND Graph Compiler (compiles arithmetic/logic into pure 320-bit NAND packets)
-class NandNetlistCompiler {
-public:
-    explicit NandNetlistCompiler(ProcessBitMemory& mem, uint64_t pid = 1)
-        : mem_(mem), pid_(pid) {}
-
-    uint64_t emit_nand(uint64_t l, uint64_t r, uint64_t wb = UINT64_MAX) {
-        if (wb == UINT64_MAX) wb = mem_.alloc_stack_bits(1);
-        program_.push_back(NandInst{pid_, l, r, wb, 0});
-        return wb;
-    }
-
-    // Universal logic gates built strictly from NAND primitives
-    uint64_t emit_not(uint64_t a) { return emit_nand(a, a); }
-    uint64_t emit_and(uint64_t a, uint64_t b) { return emit_not(emit_nand(a, b)); }
-    uint64_t emit_or(uint64_t a, uint64_t b) { return emit_nand(emit_not(a), emit_not(b)); }
-    uint64_t emit_xor(uint64_t a, uint64_t b) {
-        uint64_t n1 = emit_nand(a, b);
-        uint64_t n2 = emit_nand(a, n1);
-        uint64_t n3 = emit_nand(b, n1);
-        return emit_nand(n2, n3);
-    }
-
-    // Full 1-bit Adder compiled into 9 parallelizable NAND gates
-    std::pair<uint64_t, uint64_t> emit_full_adder(uint64_t a, uint64_t b, uint64_t cin) {
-        uint64_t axb = emit_xor(a, b);
-        uint64_t sum = emit_xor(axb, cin);
-        uint64_t c1  = emit_and(a, b);
-        uint64_t c2  = emit_and(axb, cin);
-        uint64_t cout = emit_or(c1, c2);
-        return {sum, cout};
-    }
-
-    // N-bit Ripple/Parallelizable Adder
-    std::vector<uint64_t> emit_adder(const std::vector<uint64_t>& a, const std::vector<uint64_t>& b) {
-        std::vector<uint64_t> sum(a.size());
-        uint64_t carry = mem_.alloc_stack_bits(1);
-        mem_.write_bit(carry, 0);
-        for (size_t i = 0; i < a.size(); ++i) {
-            auto [s, c] = emit_full_adder(a[i], b[i], carry);
-            sum[i] = s;
-            carry = c;
-        }
-        return sum;
-    }
-
-    const std::vector<NandInst>& program() const { return program_; }
-
-private:
-    ProcessBitMemory& mem_;
-    uint64_t pid_;
-    std::vector<NandInst> program_;
-};
-
-// Simulates the 16x16 Compute Tile (65,536 NAND operators) with Clean/Dirty hazard scheduling
 struct SimStats {
     uint64_t cycles = 0;
     uint64_t total_nands_executed = 0;
-    uint64_t max_parallel_nands_in_cycle = 0;
+    uint64_t branches_taken = 0;
 };
 
-SimStats execute_on_tile(ProcessBitMemory& mem, const std::vector<NandInst>& prog) {
+// Turing-complete execution engine supporting conditional branch IP jumps
+SimStats execute_turing_program(ProcessBitMemory& mem,
+                                const std::vector<NandInst>& prog,
+                                uint64_t max_steps = 100000) {
     SimStats stats{};
-    const size_t n = prog.size();
-    std::vector<uint8_t> done(n, 0);
+    uint64_t ip = 0;
+    const uint64_t prog_len = static_cast<uint64_t>(prog.size());
 
-    // Mark all target write-back bits DIRTY prior to execution wave
-    for (const auto& inst : prog) {
-        mem.mark_dirty(inst.wb_addr);
-    }
+    while (ip < prog_len && stats.total_nands_executed < max_steps) {
+        // Group consecutive non-branching instructions into a parallel wavefront
+        size_t wave_end = static_cast<size_t>(ip);
+        while (wave_end < prog.size() &&
+               prog[wave_end].cond_branch_ip == 0 &&
+               (wave_end - static_cast<size_t>(ip)) < 65536) {
+            ++wave_end;
+        }
+        // Include a single conditional branch instruction at the tail of the wavefront if present
+        if (wave_end < prog.size() && prog[wave_end].cond_branch_ip != 0 &&
+            wave_end == static_cast<size_t>(ip)) {
+            ++wave_end;
+        }
 
-    size_t completed = 0;
-    while (completed < n) {
-        std::vector<size_t> ready_wave;
-        for (size_t i = 0; i < n; ++i) {
-            if (done[i]) continue;
-            if (mem.is_clean(prog[i].l_addr) && mem.is_clean(prog[i].r_addr)) {
-                ready_wave.push_back(i);
-                if (ready_wave.size() == 65536) break; // 16x16 x 256 NAND operators max per wave
+        const size_t wave_len = wave_end - static_cast<size_t>(ip);
+        std::vector<uint8_t> done(wave_len, 0);
+        for (size_t k = 0; k < wave_len; ++k) {
+            mem.mark_dirty(prog[ip + k].wb_addr);
+        }
+
+        size_t completed = 0;
+        bool jumped = false;
+        while (completed < wave_len) {
+            std::vector<size_t> ready;
+            for (size_t k = 0; k < wave_len; ++k) {
+                if (done[k]) continue;
+                const auto& inst = prog[ip + k];
+                if (mem.is_clean(inst.l_addr) && mem.is_clean(inst.r_addr)) {
+                    ready.push_back(k);
+                }
+            }
+            assert(!ready.empty() && "NAND dependency deadlock!");
+            stats.cycles++;
+            stats.total_nands_executed += ready.size();
+
+            for (size_t k : ready) {
+                const auto& inst = prog[ip + k];
+                const uint8_t l = mem.read_bit(inst.l_addr);
+                const uint8_t r = mem.read_bit(inst.r_addr);
+                const uint8_t out = (~(l & r)) & 1U;
+                mem.mark_read_ack(inst.l_addr);
+                mem.mark_read_ack(inst.r_addr);
+                mem.write_bit(inst.wb_addr, out);
+                done[k] = 1;
+                ++completed;
+
+                if (inst.cond_branch_ip != 0 && out == 1U) {
+                    ip = inst.cond_branch_ip - 1; // Jump to target IP (1-based target -> 0-based index)
+                    stats.branches_taken++;
+                    jumped = true;
+                }
             }
         }
 
-        assert(!ready_wave.empty() && "Deadlock detected in NAND dependency graph!");
-        stats.cycles++;
-        stats.total_nands_executed += ready_wave.size();
-        stats.max_parallel_nands_in_cycle = std::max<uint64_t>(
-            stats.max_parallel_nands_in_cycle, ready_wave.size());
-
-        // Fire all independent NAND gates simultaneously across the 128->1 reduction trees
-        for (size_t idx : ready_wave) {
-            const auto& inst = prog[idx];
-            const uint8_t l = mem.read_bit(inst.l_addr);
-            const uint8_t r = mem.read_bit(inst.r_addr);
-            const uint8_t out = (~(l & r)) & 1U;
-            mem.mark_read_ack(inst.l_addr);
-            mem.mark_read_ack(inst.r_addr);
-            mem.write_bit(inst.wb_addr, out);
-            done[idx] = 1;
-            ++completed;
+        if (!jumped) {
+            ip = wave_end;
         }
     }
     return stats;
@@ -190,44 +150,75 @@ SimStats execute_on_tile(ProcessBitMemory& mem, const std::vector<NandInst>& pro
 int main() {
     using namespace brians_arch;
 
-    ProcessBitMemory proc_mem;
-    NandNetlistCompiler compiler(proc_mem, /*pid=*/42);
+    // 1. Test Gate-Level Silicon Netlist (.blif) Emulation (XOR + AND Half-Adder)
+    ProcessBitMemory mem1;
+    std::unordered_map<std::string, uint64_t> wires;
+    const std::string half_adder_blif =
+        ".model half_adder\n"
+        ".inputs a b\n"
+        ".outputs sum carry\n"
+        ".names a b sum\n"
+        "10 1\n"
+        "01 1\n"
+        ".names a b carry\n"
+        "11 1\n"
+        ".end\n";
 
-    // Allocate two 16-bit numbers on the upward-growing stack, and output buffer on downward-growing heap
-    std::vector<uint64_t> a_bits(16), b_bits(16);
-    const uint16_t val_a = 1337;
-    const uint16_t val_b = 2026;
+    auto blif_prog = NetlistLoader::load_blif(
+        half_adder_blif, /*pid=*/100, [&]() { return mem1.alloc_stack_bits(1); }, wires);
 
-    for (int i = 0; i < 16; ++i) {
-        a_bits[i] = proc_mem.alloc_stack_bits(1);
-        b_bits[i] = proc_mem.alloc_stack_bits(1);
-        proc_mem.write_bit(a_bits[i], (val_a >> i) & 1U);
-        proc_mem.write_bit(b_bits[i], (val_b >> i) & 1U);
-    }
+    mem1.write_bit(wires["a"], 1);
+    mem1.write_bit(wires["b"], 1);
+    SimStats blif_stats = execute_turing_program(mem1, blif_prog);
+    const uint8_t sum_bit = mem1.read_bit(wires["sum"]);
+    const uint8_t carry_bit = mem1.read_bit(wires["carry"]);
+    assert(sum_bit == 0 && carry_bit == 1);
 
-    auto sum_bits = compiler.emit_adder(a_bits, b_bits);
-    uint64_t heap_out_base = proc_mem.alloc_heap_bits(16);
-    std::vector<uint64_t> heap_out_bits(16);
-    for (int i = 0; i < 16; ++i) {
-        // Copy stack result to heap via double-NAND (NOT -> NOT)
-        uint64_t inv = compiler.emit_not(sum_bits[i]);
-        heap_out_bits[i] = compiler.emit_nand(inv, inv, heap_out_base + i);
-    }
+    // 2. Test Turing-Complete Conditional Branch IP Loop (4-iteration shift-register counter)
+    ProcessBitMemory mem2;
+    uint64_t bit0 = mem2.alloc_stack_bits(1);
+    uint64_t bit1 = mem2.alloc_stack_bits(1);
+    uint64_t bit2 = mem2.alloc_stack_bits(1);
+    uint64_t one  = mem2.alloc_stack_bits(1);
+    uint64_t tmp0 = mem2.alloc_stack_bits(1);
+    uint64_t tmp1 = mem2.alloc_stack_bits(1);
+    uint64_t loop_cond = mem2.alloc_stack_bits(1);
 
-    SimStats stats = execute_on_tile(proc_mem, compiler.program());
+    // Initialize 3-bit shift counter = 111; shifts 0 in from left until bit0 becomes 0
+    mem2.write_bit(bit0, 1);
+    mem2.write_bit(bit1, 1);
+    mem2.write_bit(bit2, 1);
+    mem2.write_bit(one,  1);
 
-    uint16_t result = 0;
-    for (int i = 0; i < 16; ++i) {
-        result |= (static_cast<uint16_t>(proc_mem.read_bit(heap_out_bits[i])) << i);
-    }
+    // Program (1-based jump target 1 = index 0):
+    // IP 0: tmp0 = NOT(bit1)
+    // IP 1: bit0 = NOT(tmp0)  [bit0 <- bit1]
+    // IP 2: tmp1 = NOT(bit2)
+    // IP 3: bit1 = NOT(tmp1)  [bit1 <- bit2]
+    // IP 4: bit2 = NAND(one, one) [bit2 <- 0]
+    // IP 5: tmp0 = NOT(bit0)
+    // IP 6: loop_cond = NOT(tmp0); if (loop_cond == 1) jump to IP 1 (index 0)
+    std::vector<NandInst> loop_prog = {
+        {200, bit1, bit1, tmp0, 0},
+        {200, tmp0, tmp0, bit0, 0},
+        {200, bit2, bit2, tmp1, 0},
+        {200, tmp1, tmp1, bit1, 0},
+        {200, one,  one,  bit2, 0},
+        {200, bit0, bit0, tmp0, 0},
+        {200, tmp0, tmp0, loop_cond, /*cond_branch_ip=*/1}
+    };
 
-    std::cout << "BriansArch 16x16x256 NAND Tile Simulation\n"
-              << "  Compiled NAND Gates:  " << stats.total_nands_executed << "\n"
-              << "  Wavefront Cycles:     " << stats.cycles << "\n"
-              << "  Max Parallel Gates:   " << stats.max_parallel_nands_in_cycle << " gates/cycle\n"
-              << "  Stack Input A + B:    " << val_a << " + " << val_b << "\n"
-              << "  Heap Output Result:   " << result
-              << (result == (val_a + val_b) ? " [PASS - Bit-Exact]\n" : " [FAIL]\n");
+    SimStats loop_stats = execute_turing_program(mem2, loop_prog);
+    assert(mem2.read_bit(bit0) == 0 && loop_stats.branches_taken == 2);
 
-    return (result == (val_a + val_b)) ? 0 : 1;
+    std::cout << "BriansArch Silicon Netlist & Turing Branch Verification\n"
+              << "  [1] .blif Half-Adder (1+1): sum=" << int(sum_bit) << " carry=" << int(carry_bit)
+              << " (" << blif_stats.total_nands_executed << " NANDs) [PASS]\n"
+              << "  [2] cond_branch_ip Loop:    branches_taken=" << loop_stats.branches_taken
+              << " total_NANDs=" << loop_stats.total_nands_executed << " [PASS]\n"
+              << "  [3] Target Hardware Scaling:\n"
+              << "      - Single-Board Computer (16 Tiles):   1,048,576 NAND gates\n"
+              << "      - PCIe Plugin Card (256 Tiles):      16,777,216 NAND gates\n"
+              << "      - Multi-Socket Mobo (2048 Tiles):   134,217,728 NAND gates\n";
+    return 0;
 }

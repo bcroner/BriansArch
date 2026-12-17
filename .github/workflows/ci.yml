@@ -16,13 +16,14 @@ jobs:
       - name: Install Verilator for SystemVerilog RTL Lint
         run: sudo apt-get update && sudo apt-get install -y verilator
 
-      - name: Lint Synthesizable SystemVerilog RTL (16x16x256 NAND Tile)
+      - name: Lint Synthesizable SystemVerilog RTL (16x16x256 Tile + PCIe Bridge)
         run: |
           verilator --lint-only -Wall \
             rtl/pkg/brians_arch_pkg.sv \
             rtl/core/nand_operator.sv \
             rtl/core/nand_unit_256.sv \
-            rtl/tile/compute_tile_16x16.sv
+            rtl/tile/compute_tile_16x16.sv \
+            rtl/io/pcie_tile_bridge.sv
 
       - name: Build & Run C++20 NAND Dataflow Simulator
         run: |

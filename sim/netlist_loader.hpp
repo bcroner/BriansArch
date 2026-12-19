@@ -21,11 +21,14 @@ struct NandInst {
 // and lowers every gate directly into uniform 320-bit NAND instructions.
 class NetlistLoader {
 public:
+    // const_bits, when given, points to two bit addresses holding constant 0 and
+    // constant 1; they are needed only by gates whose output is a constant.
     template <typename AllocFn>
     static std::vector<NandInst> load_blif(const std::string& blif_text,
                                            uint64_t pid,
                                            AllocFn&& alloc_bit,
-                                           std::unordered_map<std::string, uint64_t>& wire_map) {
+                                           std::unordered_map<std::string, uint64_t>& wire_map,
+                                           const uint64_t* const_bits = nullptr) {
         std::vector<NandInst> prog;
         std::istringstream stream(blif_text);
         std::string line;
@@ -69,14 +72,19 @@ public:
                 // Read truth table rows (e.g., "11 1" for AND, "0 1" for NOT, "1- 1 / -1 1" for OR)
                 std::vector<std::string> cubes;
                 while (stream.peek() == '0' || stream.peek() == '1' || stream.peek() == '-') {
-                    std::string cube, out_val;
-                    stream >> cube >> out_val;
-                    std::getline(stream, line); // consume rest of line
+                    std::getline(stream, line);
+                    std::istringstream rs(line);
+                    std::string first, second;
+                    rs >> first >> second;
+                    // A gate with no inputs has rows of one field: its output value.
+                    const std::string cube    = second.empty() ? std::string() : first;
+                    const std::string out_val = second.empty() ? first : second;
                     if (out_val == "1") cubes.push_back(cube);
                 }
 
                 // Synthesize Sum-of-Products strictly out of 2-input NAND gates
                 std::vector<uint64_t> product_terms;
+                bool always_true = false;  // a row with no literals covers every input
                 for (const auto& cube : cubes) {
                     std::vector<uint64_t> literals;
                     for (size_t i = 0; i < ports.size() && i < cube.size(); ++i) {
@@ -84,7 +92,7 @@ public:
                         if (cube[i] == '1') literals.push_back(w_addr);
                         else if (cube[i] == '0') literals.push_back(emit_not(w_addr));
                     }
-                    if (literals.empty()) continue;
+                    if (literals.empty()) { always_true = true; continue; }
                     uint64_t acc = literals[0];
                     for (size_t k = 1; k < literals.size(); ++k) {
                         uint64_t n = emit_nand(acc, literals[k], alloc_bit());
@@ -93,7 +101,15 @@ public:
                     product_terms.push_back(acc);
                 }
 
-                if (product_terms.size() == 1) {
+                if (always_true || product_terms.empty()) {
+                    // Constant output: 1 = NAND(0, 0), 0 = NAND(1, 1).
+                    if (const_bits == nullptr) {
+                        throw std::runtime_error("gate '" + out_wire +
+                                                 "' is constant; pass const_bits to load_blif");
+                    }
+                    const uint64_t c = always_true ? const_bits[0] : const_bits[1];
+                    emit_nand(c, c, out_addr);
+                } else if (product_terms.size() == 1) {
                     // Copy single product term to out_addr via double-NAND
                     uint64_t inv = emit_not(product_terms[0]);
                     emit_nand(inv, inv, out_addr);

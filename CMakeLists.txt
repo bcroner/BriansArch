@@ -10,3 +10,9 @@ if(MSVC)
 else()
     target_compile_options(brians_arch_sim PRIVATE -O3 -Wall -Wextra)
 endif()
+
+# Simulator tests: adders at every width, the three ISA lifters, the netlist loader
+enable_testing()
+add_executable(sim_tests sim/tests/sim_tests.cpp)
+target_include_directories(sim_tests PRIVATE sim)
+add_test(NAME sim_tests COMMAND sim_tests)

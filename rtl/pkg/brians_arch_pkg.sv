@@ -1,8 +1,11 @@
 package brians_arch_pkg;
 
+    // ADDR_WIDTH, INST_WIDTH and CACHE_BITS document the architecture; the types below use them literally.
+    /* verilator lint_off UNUSEDPARAM */
     localparam int unsigned ADDR_WIDTH      = 64;
     localparam int unsigned INST_WIDTH      = 320; // 5 x 64-bit fields
     localparam int unsigned CACHE_BITS      = 16;  // 16 bits per memory block
+    /* verilator lint_on UNUSEDPARAM */
     localparam int unsigned UNIT_NAND_COUNT = 256; // 128->64->32->16->8->4->2->1 + root feedback
     localparam int unsigned UNIT_IO_WIDTH   = 256; // 256-bit bidirectional I/O port per unit
     localparam int unsigned TILE_ROWS       = 16;  // 16 horizontal lanes (16 RISC-V lane cores)

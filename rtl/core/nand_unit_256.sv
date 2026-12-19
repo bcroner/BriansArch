@@ -13,7 +13,8 @@ module nand_unit_256
     input  logic                      io_write_en,
     output logic [UNIT_IO_WIDTH-1:0]  io_data_out,
     output logic                      unit_busy,
-    output logic                      unit_done
+    output logic                      unit_done,
+    output logic                      unit_accept  // ready for a load beat (idle or loading)
 );
 
     unit_proto_state_t state;
@@ -31,19 +32,30 @@ module nand_unit_256
     // Level 7: [254]      (1 gate)
     // Root/Feedback: [255] (1 gate)
     logic [255:0]      op_load_en;
+    logic [255:0]      op_load_cache_en;
     nand_inst_t        op_inst_bus;
+    logic [63:0]       op_branch_ip_bus;
     cache_block16_t    op_cache_bus;
 
+    // Per-operator status. Branch targets and cache blocks are kept per operator
+    // (one 64-bit IP and one 176-bit block each), not squeezed into single bits.
+    /* verilator lint_off UNUSEDSIGNAL */
     logic [255:0]      op_ready;
-    logic [255:0]      op_done;
-    logic [255:0]      op_result;
     logic [255:0]      op_branch;
-    logic [63:0]       op_next_ip;
-    cache_block16_t    op_cache_out;
+    logic [63:0]       op_next_ip   [UNIT_NAND_COUNT];
+    cache_block16_t    op_cache_out [UNIT_NAND_COUNT];
+    /* verilator lint_on UNUSEDSIGNAL */
+    logic [255:0]      op_done;
+    // Results feed the next tree level combinationally. Bits of one vector feed
+    // other bits of the same vector, which Verilator reports as UNOPTFLAT; the
+    // paths form a tree (each level reads the level below), never a loop.
+    /* verilator lint_off UNOPTFLAT */
+    logic [255:0]      op_result;
 
     // Uniform Mux/Demux cascade routing between tree levels (128 -> 64 -> 32 -> 16 -> 8 -> 4 -> 2 -> 1)
     logic [255:0]      casc_l_val, casc_l_bit;
     logic [255:0]      casc_r_val, casc_r_bit;
+    /* verilator lint_on UNOPTFLAT */
 
     always_comb begin
         casc_l_val = '0;
@@ -111,7 +123,13 @@ module nand_unit_256
                 .rst_n           (rst_n),
                 .load_en         (op_load_en[g]),
                 .inst_in         (op_inst_bus),
+                .load_cache_en   (op_load_cache_en[g]),
+                .branch_ip_in    (op_branch_ip_bus),
                 .cache_in        (op_cache_bus),
+                // Levels 1-7 take both operands from their children; the root (255)
+                // takes its left operand from operator 254 and its right from its cache.
+                .cascade_l_wired (g >= 128),
+                .cascade_r_wired (g >= 128 && g < 255),
                 .cascade_l_valid (casc_l_val[g]),
                 .cascade_l_bit   (casc_l_bit[g]),
                 .cascade_r_valid (casc_r_val[g]),
@@ -127,21 +145,36 @@ module nand_unit_256
         end
     endgenerate
 
-    // Single-line protocol controller + Mux/Demux Demultiplexer
-    always_comb begin
-        op_load_en   = '0;
-        op_inst_bus  = '0;
-        op_cache_bus = '0;
+    // Single-line protocol controller + Mux/Demux Demultiplexer.
+    // A unit is loaded with 512 beats of 256 bits, operator 0 to 255 in each phase:
+    //   LOAD_INST  beat: [63:0] pid, [127:64] l_addr, [191:128] r_addr, [255:192] wb_addr
+    //   LOAD_CACHE beat: [63:0] cond_branch_ip, [127:64] tag_block_addr,
+    //                    [143:128] data, [159:144] clean, [255:160] reserved (zero)
+    // The first LOAD_INST beat also starts the unit from IDLE.
+    wire load_beat = unit_selected && io_write_en;
+    wire inst_beat = load_beat && ((state == PROTO_IDLE && single_line_sig) || state == PROTO_LOAD_INST);
+    wire [7:0] inst_idx = (state == PROTO_IDLE) ? 8'd0 : shift_idx;
 
-        if (state == PROTO_LOAD_INST && unit_selected && io_write_en) begin
-            op_load_en[shift_idx]        = 1'b1;
+    always_comb begin
+        op_load_en       = '0;
+        op_load_cache_en = '0;
+        op_inst_bus      = '0;
+        op_branch_ip_bus = '0;
+        op_cache_bus     = '0;
+
+        if (inst_beat) begin
+            op_load_en[inst_idx]         = 1'b1;
             op_inst_bus.pid              = io_data_in[63:0];
             op_inst_bus.l_addr           = io_data_in[127:64];
             op_inst_bus.r_addr           = io_data_in[191:128];
             op_inst_bus.wb_addr          = io_data_in[255:192];
-            op_cache_bus.pid             = io_data_in[63:0];
-            op_cache_bus.tag_block_addr  = io_data_in[255:196];
-            op_cache_bus.clean           = 16'hFFFF;
+        end else if (load_beat && state == PROTO_LOAD_CACHE) begin
+            op_load_cache_en[shift_idx]  = 1'b1;
+            op_branch_ip_bus             = io_data_in[63:0];
+            op_cache_bus.tag_block_addr  = io_data_in[127:64];
+            op_cache_bus.data            = io_data_in[143:128];
+            op_cache_bus.clean           = io_data_in[159:144];
+            op_cache_bus.read_ack        = 16'hFFFF;
         end
     end
 
@@ -153,15 +186,27 @@ module nand_unit_256
         end else begin
             case (state)
                 PROTO_IDLE: begin
-                    if (unit_selected && single_line_sig) begin
+                    if (load_beat && single_line_sig) begin
+                        // This beat already loaded operator 0's instruction.
                         state     <= PROTO_LOAD_INST;
-                        shift_idx <= 8'd0;
+                        shift_idx <= 8'd1;
                     end
                 end
                 PROTO_LOAD_INST: begin
-                    if (unit_selected && io_write_en) begin
+                    if (load_beat) begin
                         if (shift_idx == 8'd255) begin
-                            state <= PROTO_EXEC_TREE;
+                            state     <= PROTO_LOAD_CACHE;
+                            shift_idx <= 8'd0;
+                        end else begin
+                            shift_idx <= shift_idx + 8'd1;
+                        end
+                    end
+                end
+                PROTO_LOAD_CACHE: begin
+                    if (load_beat) begin
+                        if (shift_idx == 8'd255) begin
+                            state     <= PROTO_EXEC_TREE;
+                            shift_idx <= 8'd0;
                         end else begin
                             shift_idx <= shift_idx + 8'd1;
                         end
@@ -186,5 +231,7 @@ module nand_unit_256
     assign io_data_out = io_out_reg;
     assign unit_busy   = (state != PROTO_IDLE);
     assign unit_done   = (state == PROTO_DRAIN_IO);
+    assign unit_accept = (state == PROTO_IDLE) || (state == PROTO_LOAD_INST) ||
+                         (state == PROTO_LOAD_CACHE);
 
 endmodule : nand_unit_256

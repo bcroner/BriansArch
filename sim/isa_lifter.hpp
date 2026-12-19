@@ -38,13 +38,16 @@ public:
         return rf;
     }
 
-    // O(log N) Kogge-Stone Parallel Prefix Carry-Lookahead Adder compiled into pure NANDs
+    // O(log N) Kogge-Stone Parallel Prefix Carry-Lookahead Adder compiled into pure NANDs.
+    // Returns the bit addresses of the sum. They are freshly allocated, so every bit
+    // is written once (single assignment) and an instruction whose destination is
+    // also a source (ADD RAX, RCX) reads its sources before they are replaced: the
+    // lifter simply maps the destination register to the new bits.
     template <typename AllocFn>
-    static void emit_cla_adder(std::vector<NandInst>& prog, uint64_t pid,
-                               const std::vector<uint64_t>& a_bits,
-                               const std::vector<uint64_t>& b_bits,
-                               const std::vector<uint64_t>& dst_bits,
-                               uint64_t zero_bit, AllocFn&& alloc_bit) {
+    static std::vector<uint64_t> emit_cla_adder(std::vector<NandInst>& prog, uint64_t pid,
+                                                const std::vector<uint64_t>& a_bits,
+                                                const std::vector<uint64_t>& b_bits,
+                                                uint64_t zero_bit, AllocFn&& alloc_bit) {
         const uint32_t W = static_cast<uint32_t>(a_bits.size());
         auto nand = [&](uint64_t l, uint64_t r, uint64_t wb = UINT64_MAX) {
             if (wb == UINT64_MAX) wb = alloc_bit();
@@ -72,21 +75,21 @@ public:
             std::vector<uint64_t> p_next = p;
             for (uint32_t i = d; i < W; ++i) {
                 g_next[i] = bit_or(g[i], bit_and(p[i], g[i - d]));
-                if (i + d < W) {
-                    p_next[i] = bit_and(p[i], p[i - d]);
-                }
+                // Group propagate over 2d bits ending at i. Needed for every i >= d:
+                // the next stage reads p[i] itself, not only p[i - 2d].
+                p_next[i] = bit_and(p[i], p[i - d]);
             }
             g = std::move(g_next);
             p = std::move(p_next);
         }
 
         // Final parallel sum generation: S[i] = P_init[i] ^ Carry[i]
+        std::vector<uint64_t> sum(W);
         for (uint32_t i = 0; i < W; ++i) {
             uint64_t carry_in = (i == 0) ? zero_bit : g[i - 1];
-            uint64_t sum = bit_xor(p_init[i], carry_in);
-            uint64_t s_inv = inv(sum);
-            nand(s_inv, s_inv, dst_bits[i]);
+            sum[i] = bit_xor(p_init[i], carry_in);
         }
+        return sum;
     }
 
     template <typename AllocFn>
@@ -100,8 +103,8 @@ public:
             const uint32_t rs1    = (inst >> 15) & 0x1FU;
             const uint32_t rs2    = (inst >> 20) & 0x1FU;
             if (opcode == 0x33U && funct3 == 0x0 && rd != 0) {
-                emit_cla_adder(prog, pid, rf.reg_bits[rs1], rf.reg_bits[rs2],
-                               rf.reg_bits[rd], rf.zero_bit, alloc_bit);
+                rf.reg_bits[rd] = emit_cla_adder(prog, pid, rf.reg_bits[rs1], rf.reg_bits[rs2],
+                                                 rf.zero_bit, alloc_bit);
             }
         }
         return prog;
@@ -113,11 +116,12 @@ public:
         std::vector<NandInst> prog;
         size_t i = 0;
         while (i + 2 < bytes.size()) {
-            if (bytes[i] == 0x48U && bytes[i + 1] == 0x01U) {
+            // REX.W 01 /r with ModRM mod = 11: ADD r/m64 (register), r64
+            if (bytes[i] == 0x48U && bytes[i + 1] == 0x01U && (bytes[i + 2] >> 6) == 0x3U) {
                 const uint32_t src = (bytes[i + 2] >> 3) & 0x7U;
                 const uint32_t dst = bytes[i + 2] & 0x7U;
-                emit_cla_adder(prog, pid, rf.reg_bits[dst], rf.reg_bits[src],
-                               rf.reg_bits[dst], rf.zero_bit, alloc_bit);
+                rf.reg_bits[dst] = emit_cla_adder(prog, pid, rf.reg_bits[dst], rf.reg_bits[src],
+                                                  rf.zero_bit, alloc_bit);
                 i += 3;
             } else {
                 ++i;
@@ -139,8 +143,8 @@ public:
                 const uint32_t rd  = spirv[i + 2] % rf.reg_bits.size();
                 const uint32_t rs1 = spirv[i + 3] % rf.reg_bits.size();
                 const uint32_t rs2 = spirv[i + 4] % rf.reg_bits.size();
-                emit_cla_adder(prog, pid, rf.reg_bits[rs1], rf.reg_bits[rs2],
-                               rf.reg_bits[rd], rf.zero_bit, alloc_bit);
+                rf.reg_bits[rd] = emit_cla_adder(prog, pid, rf.reg_bits[rs1], rf.reg_bits[rs2],
+                                                 rf.zero_bit, alloc_bit);
             }
             i += wc;
         }

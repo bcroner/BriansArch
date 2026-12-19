@@ -26,6 +26,17 @@ jobs:
             rtl/io/pcie_tile_bridge.sv
 
       - name: Build & Run C++20 NAND Dataflow Simulator
+
+              - name: Run simulator tests
+        run: ctest --test-dir build --output-on-failure
+
+      - name: RTL testbench (load, execute, drain through the bridge)
+        run: |
+          verilator --binary --timing -Wno-fatal -Wno-lint -Wno-style --top-module tb_tile \
+            rtl/pkg/brians_arch_pkg.sv rtl/core/nand_operator.sv rtl/core/nand_unit_256.sv \
+            rtl/tile/compute_tile_16x16.sv rtl/io/pcie_tile_bridge.sv tb/tb_tile.sv -o tb_tile
+          ./obj_dir/tb_tile | tee tb.log
+          grep -q "ALL TESTS PASSED" tb.log
         run: |
           cmake -B build -DCMAKE_BUILD_TYPE=Release
           cmake --build build --config Release

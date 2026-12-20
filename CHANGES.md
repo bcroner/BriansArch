@@ -1,3 +1,22 @@
+# BriansArch changes
+
+## Groups of interconnected 256-NAND units
+
+* `rtl/group/`: crossbar unit, Beneš network and group (256 units, 65,536
+  NAND gates, in the architecture) with shared process bits and a process ID.
+  Lints clean with `-Wall` at 4, 16 and 256 units.
+* `sim/group_mapper.hpp`: group compiler (placement, port allocation, Beneš
+  routing, configuration writes) and a cycle-level model of the group.
+* `tb/tb_group.cpp`: Verilator testbench: a 64-bit adder spread over the
+  group, random circuits up to the whole group, process ownership. Every gate
+  is checked against the dataflow simulator and every run's cycle count
+  against the model.
+* `sim/tests/sim_tests.cpp`: 146 more tests: Beneš routing up to 32,768
+  ports, adders on 16- and 256-unit groups, refusal of programs that do not fit.
+* CI: the workflow file was not valid YAML (a step without a command, a
+  misindented step, a step with two `run:` keys), so it could not run. Rewritten
+  with every step, plus the group lint and testbench.
+
 # BriansArch fixes
 
 Before these changes, every CI run failed: the simulator did not compile, its

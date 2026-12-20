@@ -1,6 +1,7 @@
 // Tests for the NAND dataflow simulator, the ISA lifters and the netlist loader.
 // Build: g++ -std=c++20 -O2 -Isim sim/tests/sim_tests.cpp -o sim_tests
 #include "isa_lifter.hpp"
+#include "group_mapper.hpp"
 #include "nand_executor.hpp"
 #include "netlist_loader.hpp"
 #include <cstdint>
@@ -190,6 +191,61 @@ int main() {
         check(s.cycles == prog.size() && s.max_parallel_nands == 1, "one gate per cycle when width is 1");
     }
     std::printf("executor rules:          %d tests\n", tests - before);
+
+    // 7. Groups of crossbar units (rtl/group): Beneš routing, compiler, cycle model.
+    before = tests;
+    {
+        std::mt19937 r32(3);
+        for (uint32_t n = 2; n <= 32768; n *= 2)
+            for (int t = 0; t < (n > 4096 ? 2 : 10); ++t) {
+                std::vector<uint32_t> p(n);
+                for (uint32_t i = 0; i < n; ++i) p[i] = i;
+                std::shuffle(p.begin(), p.end(), r32);
+                std::vector<uint8_t> bits;
+                group::benes_route(p, bits);
+                size_t at = 0;
+                check(group::benes_apply(bits, at, n) == p && bits.size() == size_t(n / 2) * (2 * group::Params::log2(n) - 1),
+                      "Benes routing of " + std::to_string(n) + " ports");
+            }
+        // 64-bit adders on a 16-unit group and on a full 256-unit group (18 adders, 79% of the gates)
+        for (uint32_t units : {16u, 256u}) {
+            const int nadd = units == 16 ? 1 : 18;
+            std::vector<NandInst> prog;
+            std::vector<std::vector<uint64_t>> sums;
+            std::vector<std::pair<uint64_t, uint64_t>> ab;
+            uint64_t next = 1u << 20;
+            for (int k = 0; k < nadd; ++k) {
+                std::vector<uint64_t> A(64), B(64);
+                for (int i = 0; i < 64; ++i) { A[size_t(i)] = uint64_t(k * 200 + i); B[size_t(i)] = uint64_t(k * 200 + 64 + i); }
+                sums.push_back(MultiIsaLifter::emit_cla_adder(prog, 1, A, B, 100000, [&] { return next++; }));
+                ab.push_back({rng(), rng()});
+            }
+            auto val = [&](uint64_t x) -> uint8_t {
+                if (x == 100000) return 0;
+                const uint64_t k = x / 200, i = x % 200;
+                return uint8_t(i < 64 ? (ab[k].first >> i) & 1 : (ab[k].second >> (i - 64)) & 1);
+            };
+            const auto m = group::map_program(prog, val, {units, 256, 128, 32, 512});
+            const auto res = group::run_model(m);
+            for (int k = 0; k < nadd; ++k) {
+                uint64_t got = 0;
+                for (int i = 0; i < 64; ++i) {
+                    const auto [u, g] = m.gate_of.at(sums[size_t(k)][size_t(i)]);
+                    got |= uint64_t(res.gval[u][g]) << i;
+                }
+                check(got == ab[size_t(k)].first + ab[size_t(k)].second, "adder on a group of " + std::to_string(units) + " units");
+            }
+        }
+        // a program that does not fit is refused with a reason, not mis-mapped
+        bool refused = false;
+        try {
+            std::vector<NandInst> big;
+            for (uint64_t i = 0; i < 16 * 256 + 1; ++i) big.push_back(NandInst{1, 0, 1, 10 + i, 0});
+            group::map_program(big, [](uint64_t) -> uint8_t { return 0; }, {16, 256, 128, 32, 512});
+        } catch (const group::MapError&) { refused = true; }
+        check(refused, "a program larger than the group is refused");
+    }
+    std::printf("unit groups:             %d tests\n", tests - before);
 
     std::printf("total: %d tests, %d failures\n", tests, fails);
     return fails ? 1 : 0;

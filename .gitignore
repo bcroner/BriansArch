@@ -1,0 +1,4 @@
+build/
+obj_dir/
+obj_group/
+*.log

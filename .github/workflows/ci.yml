@@ -13,10 +13,10 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install Verilator for SystemVerilog RTL Lint
+      - name: Install Verilator
         run: sudo apt-get update && sudo apt-get install -y verilator
 
-      - name: Lint Synthesizable SystemVerilog RTL (16x16x256 Tile + PCIe Bridge)
+      - name: Lint RTL (16x16x256 tile + PCIe bridge)
         run: |
           verilator --lint-only -Wall \
             rtl/pkg/brians_arch_pkg.sv \
@@ -25,9 +25,18 @@ jobs:
             rtl/tile/compute_tile_16x16.sv \
             rtl/io/pcie_tile_bridge.sv
 
-      - name: Build & Run C++20 NAND Dataflow Simulator
+      - name: Lint RTL (group of crossbar units, 16 units)
+        run: |
+          verilator --lint-only -Wall -GUNITS=16 --top-module nand_group \
+            rtl/group/nand_unit_xbar.sv rtl/group/benes_network.sv rtl/group/nand_group.sv
 
-              - name: Run simulator tests
+      - name: Build and run the C++20 NAND dataflow simulator
+        run: |
+          cmake -B build -DCMAKE_BUILD_TYPE=Release
+          cmake --build build --config Release
+          ./build/brians_arch_sim
+
+      - name: Run simulator tests
         run: ctest --test-dir build --output-on-failure
 
       - name: RTL testbench (load, execute, drain through the bridge)
@@ -37,7 +46,11 @@ jobs:
             rtl/tile/compute_tile_16x16.sv rtl/io/pcie_tile_bridge.sv tb/tb_tile.sv -o tb_tile
           ./obj_dir/tb_tile | tee tb.log
           grep -q "ALL TESTS PASSED" tb.log
+
+      - name: RTL testbench (group of 16 crossbar units, programs from the group compiler)
         run: |
-          cmake -B build -DCMAKE_BUILD_TYPE=Release
-          cmake --build build --config Release
-          ./build/brians_arch_sim
+          verilator --cc --exe --build -j 2 -O2 -Wno-fatal -Wno-lint -Wno-style --Mdir obj_group -GUNITS=16 \
+            --top-module nand_group rtl/group/nand_unit_xbar.sv rtl/group/benes_network.sv rtl/group/nand_group.sv \
+            tb/tb_group.cpp -CFLAGS "-O1 -std=c++20 -I$PWD/sim -DTB_UNITS=16" -o tb_group
+          ./obj_group/tb_group | tee tbg.log
+          grep -q "ALL TESTS PASSED" tbg.log

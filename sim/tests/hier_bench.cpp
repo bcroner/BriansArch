@@ -15,7 +15,7 @@
 
 using namespace brians_arch;
 
-static uint32_t gE = 16, gP = 128;
+static uint32_t gE = 12, gP = 128, g_dup = 0;
 static group_hier::Params prm_for(uint32_t units, uint32_t = 0) {
     group_hier::Params p;
     p.units = units;
@@ -101,6 +101,7 @@ static int random_fits(uint32_t n, uint32_t gp, uint32_t lanes, uint32_t seeds) 
             }
             ok += good;
             if (!good) std::printf("  WRONG RESULT random %u/%u seed %u\n", n, gp, t);
+            g_dup += m.duplicated;
         } catch (const group::MapError&) {}
     }
     return ok;
@@ -124,7 +125,8 @@ int main(int argc, char** argv) {
     for (uint32_t gp : {2u, 20u})
         for (uint32_t n : {2000u, 2500u, 3000u, 3500u, 4000u, 4500u, 5000u, 5500u, 6000u}) {
             const int ok = random_fits(n, gp, lanes, 3);
-            std::printf("random %u gates (%u%% global) on 32 units: %d of 3 map\n", n, gp, ok);
+            std::printf("random %u gates (%u%% global) on 32 units: %d of 3 map (%u gates duplicated)\n", n, gp, ok, g_dup);
+            g_dup = 0;
             if (!ok) break;
         }
     std::printf("%.0f s\n", std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());

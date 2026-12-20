@@ -31,7 +31,7 @@ module nand_unit_hier #(
     parameter int unsigned C  = 16,
     parameter int unsigned K  = 16,
     parameter int unsigned I  = 8,
-    parameter int unsigned E  = 16,
+    parameter int unsigned E  = 12,
     parameter int unsigned S  = 32,
     parameter int unsigned D  = 32,
     parameter int unsigned P  = 128,

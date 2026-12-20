@@ -1,5 +1,20 @@
 # BriansArch changes
 
+## Hierarchical units: logic duplication; 12 exports per cluster by default
+
+* `sim/group_mapper_hier.hpp`: when a gate's cluster has no export left for a
+  reader in another cluster, the compiler copies the gate (the same NAND of
+  the same operands, written to a fresh bit) into the reader's cluster,
+  following the chain back through operands that are starved too; every try
+  is undone if the copy and its reader do not both fit. `Mapping::duplicated`
+  counts the copies.
+* With duplication, 12 exports per cluster fits everything 16 does (adders,
+  random circuits local and long-distance), so the default is now 12
+  (`nand_unit_hier.sv` `E`, `nand_group.sv` `HE`, `Params::E`): about 9% fewer
+  transistors (0.28 billion per 256-unit group).
+* `tb/tb_group_hier.cpp`: adds 1,500-gate circuits with 20% long-distance
+  wiring (they failed to map with 12 exports before duplication).
+
 ## Hierarchical units: spilling, and the switch measured
 
 * `sim/group_mapper_hier.hpp`: a gate that fits no cluster of its unit spills

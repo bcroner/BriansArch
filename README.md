@@ -87,19 +87,20 @@ tests run 15 adders on it.
 
 | per 256-unit group (65,536 gates) | crossbar units | hierarchical units |
 |---|---|---|
-| 2-to-1 multiplexer equivalents | 133 million | 40 million |
-| flip-flops | 2.4 million | 2.7 million |
-| transistors, roughly | 0.86 billion | 0.30 billion |
-| 256 groups | ~219 billion (two-die package) | ~78 billion (one die) |
+| 2-to-1 multiplexer equivalents | 133 million | 36 million |
+| flip-flops | 2.4 million | 2.6 million |
+| transistors, roughly | 0.86 billion | 0.28 billion |
+| 256 groups | ~219 billion (two-die package) | ~71 billion (one die) |
 | 64-bit adders that fit (compiler + model) | 18 (79% of the gates), 28 cycles | 15 (66%), 53-58 cycles |
 | random, mostly local wiring | the whole group | about 55% |
 | random, 20% long-distance wiring | the whole group | about 35% |
-| adder gates per billion transistors | about 60,000 | about 142,000 |
+| adder gates per billion transistors | about 60,000 | about 157,000 |
 
 The 16-entry windows cut the operand selectors from 476,000 to 7,700
 multiplexers per unit. Per transistor the hierarchical unit now holds about
-2.3 times as many adder gates as the crossbar unit, and about 1.5 times as
+2.6 times as many adder gates as the crossbar unit, and about 1.7 times as
 many gates of mostly local random circuits, at about twice the latency.
+(Hierarchical figures are for the default of 12 exports per cluster.)
 
 ### Making the unit switch cheaper
 
@@ -110,24 +111,27 @@ compiler and model (64-bit adders on 256 units; size at 6 transistors per
 
 | unit switch | transistors per group | adders | adders per billion transistors |
 |---|---|---|---|
-| crossbar, 16 exports per cluster (default) | 0.304 billion | 15 | 49 |
-| crossbar, 12 exports per cluster (`HE = 12`) | 0.276 billion | 15 | 54 |
-| crossbar, 8 exports per cluster | 0.247 billion | 14 | 57 |
+| crossbar, 16 exports per cluster (`HE = 16`) | 0.304 billion | 15 | 49 |
+| crossbar, 12 exports per cluster (default) | 0.276 billion | 15 | 54 |
+| crossbar, 8 exports per cluster | 0.247 billion | 15 | 61 |
 | two stages through 128 shared lanes | 0.270 billion | 11 | 41 |
 | crossbar, 64 network ports per unit | 0.224 billion | 8 | 36 |
 
 A two-stage switch does not pay: a busy unit sends about 150-200 different
 values through its switch, and a two-stage switch with that many lanes costs
 as much as the crossbar. Halving the network ports starves the adders of
-connections between units. Fewer exports per cluster narrows the switch at
-no cost for adders, but a cluster whose gates are read from many other
-clusters runs out of exports: with 12, random circuits with 20%
-long-distance wiring fail to map now and then from about 1,500 gates on 32
-units (with 16, every one up to 2,500 gates fits). So 16 stays the default, and `nand_group #(.HIER(1), .HE(12))`
-(`Params::E = 12` in the compiler) is the cheaper choice for mostly local
-programs.
+connections between units. Fewer exports per cluster narrows the switch,
+but a cluster whose gates are read from many other clusters runs out of
+exports. The compiler answers that with logic duplication: when a gate's
+cluster has no export left, it computes the gate again (the same NAND of the
+same operands) in the reader's cluster, following the chain back when the
+copy's own operands are starved too, and undoes any try that does not fit.
+With duplication, 12 exports fits everything 16 does in every test above (a
+few copies per circuit: 7 or 8 in a 2,500-gate circuit with 20% long-distance
+wiring), so 12 is the default. With 8, adders still fit, but random circuits
+with long-distance wiring need many copies and sometimes fail.
 
-    cmake -S . -B build && cmake --build build && ./build/hier_bench 16 128
+    cmake -S . -B build && cmake --build build && ./build/hier_bench 12 128
 
     verilator --cc --exe --build -O2 -Wno-fatal -Wno-lint -Wno-style --Mdir obj_group_hier -GUNITS=32 -GHIER=1 \
       --top-module nand_group rtl/group/*.sv tb/tb_group_hier.cpp \

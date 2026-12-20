@@ -26,7 +26,7 @@ using namespace brians_arch;
 #define TB_UNITS 32
 #endif
 #ifndef TB_E
-#define TB_E 16   // exports per cluster: must match the group's HE parameter
+#define TB_E 12   // exports per cluster: must match the group's HE parameter
 #endif
 
 static std::unique_ptr<Vnand_group> top;
@@ -143,7 +143,7 @@ int main(int argc, char** argv) {
         struct Case { uint32_t n, global_pct; };
         // sizes that fit 32 hierarchical units (see README: about 55% of the gates
         // for mostly local wiring, about 30% with 20% long-distance wiring)
-        const std::vector<Case> cases = {{64, 20}, {700, 20}, {2500, 20}, {2000, 2}, {4500, 2}};
+        const std::vector<Case> cases = {{64, 20}, {700, 20}, {1500, 20}, {2500, 20}, {2000, 2}, {4500, 2}};
         for (auto [n, gp] : cases)
             for (int t = 0; t < 3; ++t) {
                 std::vector<NandInst> prog;

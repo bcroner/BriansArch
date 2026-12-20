@@ -25,6 +25,7 @@
 #include <map>
 #include <set>
 #include <string>
+#include <tuple>
 #include <unordered_map>
 #include <vector>
 
@@ -34,7 +35,7 @@ using group::MapError;
 
 struct Params {
     uint32_t units = 16;
-    uint32_t C = 16, K = 16, W = 16, I = 8, E = 16, S = 32, D = 32, P = 128, SH = 512;
+    uint32_t C = 16, K = 16, W = 16, I = 8, E = 12, S = 32, D = 32, P = 128, SH = 512;
     uint32_t gates() const { return C * K; }
     uint32_t net_ports() const { return units * P; }
     uint32_t NI() const { return C * I; }
@@ -56,6 +57,7 @@ struct Mapping {
     uint32_t clusters_used = 0, units_used = 0;
     uint32_t local_reads = 0, cluster_reads = 0, unit_reads = 0, input_reads = 0;   // operand reads by level
     uint32_t max_netin = 0, max_netout = 0, spilled = 0;   // spilled: gates placed outside the unit first chosen
+    uint32_t duplicated = 0;   // gates computed a second time because their cluster had no export left
 
     std::vector<std::pair<uint32_t, uint32_t>> config_writes() const {
         std::vector<std::pair<uint32_t, uint32_t>> w;
@@ -95,8 +97,9 @@ struct Mapping {
     }
 };
 
-inline Mapping map_program(const std::vector<NandInst>& prog, const std::function<uint8_t(uint64_t)>& input_value,
+inline Mapping map_program(const std::vector<NandInst>& prog_in, const std::function<uint8_t(uint64_t)>& input_value,
                            Params prm = {}, uint32_t unit_cap = 0 /* gates per unit; 0: spread evenly */) {
+    std::vector<NandInst> prog = prog_in;   // duplicated gates are appended (see below)
     const uint32_t U = prm.units, C = prm.C, K = prm.K, I = prm.I, E = prm.E, S = prm.S, D = prm.D, P = prm.P, SH = prm.SH;
     if (prm.W != 16 || K > 16 || I + 16 > 32 || prm.NE() + D + S + P + 2 > 512 || SH > 1024 || C * 16 > 256 ||
         prm.NE() > 256 || prm.XO() > 256 || S > 64 || D > 512 || E > K)
@@ -292,38 +295,90 @@ inline Mapping map_program(const std::vector<NandInst>& prog, const std::functio
     // clusters, inside each unit
     std::vector<uint32_t> open(U);
     for (uint32_t u = 0; u < U; ++u) open[u] = u * C;
-    for (uint32_t i : order) {
-        const uint32_t u = unit_assign[i];
-        bool placed = try_place(i, open[u], true);
-        if (!placed)   // the clusters holding its operands, in this unit
-            for (uint64_t a : {prog[i].l_addr, prog[i].r_addr}) {
-                auto w = writer.find(a);
-                if (w == writer.end() || uint32_t(cluster_of[w->second]) / C != u) continue;
-                if (try_place(i, uint32_t(cluster_of[w->second]), true)) { placed = true; break; }
-            }
-        for (uint32_t x = u * C; !placed && x < (u + 1) * C; ++x)   // the next empty cluster of the unit
-            if (cl[x].gates.empty() && try_place(i, x, true)) { open[u] = x; placed = true; }
-        for (uint32_t x = u * C; !placed && x < (u + 1) * C; ++x)   // any cluster of the unit with room
-            if (try_place(i, x, true)) placed = true;
-        if (!placed) {
-            // spill: the units holding its operands, then the nearest units, each
-            // first through its open cluster, then any cluster with room
-            std::vector<uint32_t> cand;
-            for (uint64_t a : {prog[i].l_addr, prog[i].r_addr}) {
-                auto w = writer.find(a);
-                if (w != writer.end()) cand.push_back(uint32_t(cluster_of[w->second]) / C);
-            }
-            for (uint32_t d = 1; d < U; ++d) { cand.push_back((u + d) % U); cand.push_back((u + U - d) % U); }
-            for (uint32_t v : cand) {
-                if (v == u) continue;
-                if (try_place(i, open[v], true)) { placed = true; }
-                for (uint32_t x = v * C; !placed && x < (v + 1) * C; ++x)
-                    if (try_place(i, x, true)) { placed = true; if (cl[x].gates.size() == 1) open[v] = x; }
-                if (placed) { ++m.spilled; break; }
-            }
+    auto place = [&](uint32_t i, uint32_t u) -> bool {
+        if (try_place(i, open[u], true)) return true;
+        for (uint64_t a : {prog[i].l_addr, prog[i].r_addr}) {   // the clusters holding its operands, in this unit
+            auto w = writer.find(a);
+            if (w == writer.end() || uint32_t(cluster_of[w->second]) / C != u) continue;
+            if (try_place(i, uint32_t(cluster_of[w->second]), true)) return true;
         }
+        for (uint32_t x = u * C; x < (u + 1) * C; ++x)   // the next empty cluster of the unit
+            if (cl[x].gates.empty() && try_place(i, x, true)) { open[u] = x; return true; }
+        for (uint32_t x = u * C; x < (u + 1) * C; ++x)   // any cluster of the unit with room
+            if (try_place(i, x, true)) return true;
+        // spill: the units holding its operands, then the nearest units, each
+        // first through its open cluster, then any cluster with room
+        std::vector<uint32_t> cand;
+        for (uint64_t a : {prog[i].l_addr, prog[i].r_addr}) {
+            auto w = writer.find(a);
+            if (w != writer.end()) cand.push_back(uint32_t(cluster_of[w->second]) / C);
+        }
+        for (uint32_t d = 1; d < U; ++d) { cand.push_back((u + d) % U); cand.push_back((u + U - d) % U); }
+        for (uint32_t v : cand) {
+            if (v == u) continue;
+            bool placed = try_place(i, open[v], true);
+            for (uint32_t x = v * C; !placed && x < (v + 1) * C; ++x)
+                if (try_place(i, x, true)) { placed = true; if (cl[x].gates.size() == 1) open[v] = x; }
+            if (placed) { ++m.spilled; return true; }
+        }
+        return false;
+    };
+    // Logic duplication: when an operand's cluster has no export left, compute
+    // that gate a second time (the same NAND of the same operands) near the
+    // reader, and read the copy. The copy writes a fresh bit address.
+    uint64_t fresh = 0;
+    for (auto& ins : prog) fresh = std::max({fresh, ins.l_addr, ins.r_addr, ins.wb_addr});
+    ++fresh;
+    auto exports_full = [&](uint32_t j) {
+        const Cluster& sc = cl[size_t(cluster_of[j])];
+        return sc.exports.size() >= E && std::find(sc.exports.begin(), sc.exports.end(), slot_of[j]) == sc.exports.end();
+    };
+    // Copy g's export-starved operands (and theirs, depth levels down) into
+    // cluster x, then put g there too. Copies write fresh bit addresses.
+    std::function<bool(uint32_t, uint32_t, int)> in_cluster = [&](uint32_t g, uint32_t x, int depth) -> bool {
+        if (try_place(g, x, true)) return true;
+        if (depth == 0 || cl[x].gates.size() + 2 > K) return false;
+        bool copied = false;
+        for (int q = 0; q < 2; ++q) {
+            const uint64_t a = q ? prog[g].r_addr : prog[g].l_addr;
+            auto w = writer.find(a);
+            if (w == writer.end() || uint32_t(cluster_of[w->second]) == x || !exports_full(w->second)) continue;
+            NandInst copy = prog[w->second];
+            copy.wb_addr = fresh++;
+            const uint32_t c = uint32_t(prog.size());
+            writer[copy.wb_addr] = c;
+            prog.push_back(copy);
+            cluster_of.push_back(-1);   // stays -1 (unused) if it cannot be placed
+            slot_of.push_back(0);
+            if (!in_cluster(c, x, depth - 1)) return false;
+            if (prog[g].l_addr == a) prog[g].l_addr = copy.wb_addr;
+            if (prog[g].r_addr == a) prog[g].r_addr = copy.wb_addr;
+            copied = true;
+        }
+        return copied && try_place(g, x, true);
+    };
+    // Place gate i in unit u; failing that, with copies of export-starved
+    // operands beside it, in each cluster in turn (every try undone if it fails).
+    auto place_dup = [&](uint32_t i, uint32_t u, int depth) -> bool {
+        if (place(i, u)) return true;
+        const uint64_t l0 = prog[i].l_addr, r0 = prog[i].r_addr;
+        for (uint32_t k = 0; k < U * C; ++k) {
+            const uint32_t x = (u * C + k) % (U * C);
+            if (cl[x].gates.size() + 2 > K) continue;
+            auto saved = std::make_tuple(cl, un, cluster_of, slot_of, home_data, netout_pair, provider_of, holders, m.perm);
+            if (in_cluster(i, x, depth)) { if (x / C != u) ++m.spilled; return true; }
+            prog[i].l_addr = l0; prog[i].r_addr = r0;
+            std::tie(cl, un, cluster_of, slot_of, home_data, netout_pair, provider_of, holders, m.perm) = std::move(saved);
+            cluster_of.resize(prog.size(), -1);
+            slot_of.resize(prog.size(), 0);
+        }
+        return false;
+    };
+    for (uint32_t i : order) {
+        const bool placed = place_dup(i, unit_assign[i], 3);
         if (!placed) throw MapError("gate " + std::to_string(i) + " fits in no cluster of the group (window, import, export or port limits)");
     }
+    for (size_t g = n; g < prog.size(); ++g) m.duplicated += cluster_of[g] >= 0;
 
     // ---- configuration
     m.units.assign(U, UnitCfg{std::vector<uint32_t>(C * K, 0), std::vector<uint32_t>(C * 16, 0), std::vector<uint32_t>(prm.NE(), 0),

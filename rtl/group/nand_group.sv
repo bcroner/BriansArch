@@ -29,7 +29,7 @@ module nand_group #(
     parameter int unsigned D     = 32,
     parameter int unsigned SH    = 512,
     parameter int unsigned HIER  = 0,
-    parameter int unsigned HE    = 16    // hierarchical units: exports per cluster (16 or 12)
+    parameter int unsigned HE    = 12    // hierarchical units: exports per cluster (12 by default; 16 also works)
 )(
     input  logic        clk,
     input  logic        rst_n,

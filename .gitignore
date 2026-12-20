@@ -2,3 +2,4 @@ build/
 obj_dir/
 obj_group/
 *.log
+obj_group_hier/

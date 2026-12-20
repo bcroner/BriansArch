@@ -55,20 +55,32 @@ static uint32_t run(uint16_t pid, uint32_t limit = 100000) {
 
 static const group::Params kPrm{TB_UNITS, 256, 128, 32, 512};
 
+// A new program: reset the group (all configuration 0), claim it again and
+// write only the words that are not 0.
 static void load(const group::Mapping& m, uint16_t pid) {
-    for (auto& [a, d] : m.config_writes()) write(a, d, pid);
+    top->rst_n = 0; tick(); top->rst_n = 1; tick();
+    write((1u << 24) | 0xFF00, pid, 0);
+    for (auto& [a, d] : m.config_writes()) if (d) write(a, d, pid);
 }
 static void load_data(const group::Mapping& m, uint16_t pid) {   // data words only (new input values)
     for (auto& [a, d] : m.config_writes())
         if (((a >> 24) == 0 && (a & 0xFFFF) >= 0x180) || ((a >> 24) == 1 && (a & 0xFFFF) >= 0xE000 && (a & 0xFFFF) < 0xE200)) write(a, d, pid);
 }
-static uint8_t gate_value(uint32_t u, uint32_t g) { return (read((u << 16) | (0x200 + g / 32)) >> (g % 32)) & 1; }
+// gate results, read once per run, 32 at a time
+static std::vector<uint32_t> g_words;
+static void snapshot() {
+    g_words.assign(size_t(kPrm.units) * 8, 0);
+    for (uint32_t u = 0; u < kPrm.units; ++u)
+        for (uint32_t w = 0; w < 8; ++w) g_words[u * 8 + w] = read((u << 16) | (0x200 + w));
+}
+static uint8_t gate_value(uint32_t u, uint32_t g) { return (g_words[u * 8 + g / 32] >> (g % 32)) & 1; }
 
 // Runs a mapped program and checks every gate against the reference values (bit -> value).
 static void run_and_check(const group::Mapping& m, const std::vector<NandInst>& prog, ProcessBitMemory& ref,
                           uint16_t pid, const char* name, bool verbose) {
     const auto model = group::run_model(m);
     const uint32_t cyc = run(pid);
+    snapshot();
     check(cyc == model.cycles, name);
     size_t wrong = 0;
     for (const auto& inst : prog) {

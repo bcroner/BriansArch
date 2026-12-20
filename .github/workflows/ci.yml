@@ -25,10 +25,10 @@ jobs:
             rtl/tile/compute_tile_16x16.sv \
             rtl/io/pcie_tile_bridge.sv
 
-      - name: Lint RTL (group of crossbar units, 16 units)
+      - name: Lint RTL (groups of crossbar and of hierarchical units)
         run: |
-          verilator --lint-only -Wall -GUNITS=16 --top-module nand_group \
-            rtl/group/nand_unit_xbar.sv rtl/group/benes_network.sv rtl/group/nand_group.sv
+          verilator --lint-only -Wall -GUNITS=16 --top-module nand_group rtl/group/*.sv
+          verilator --lint-only -Wall -GUNITS=32 -GHIER=1 --top-module nand_group rtl/group/*.sv
 
       - name: Build and run the C++20 NAND dataflow simulator
         run: |
@@ -50,7 +50,15 @@ jobs:
       - name: RTL testbench (group of 16 crossbar units, programs from the group compiler)
         run: |
           verilator --cc --exe --build -j 2 -O2 -Wno-fatal -Wno-lint -Wno-style --Mdir obj_group -GUNITS=16 \
-            --top-module nand_group rtl/group/nand_unit_xbar.sv rtl/group/benes_network.sv rtl/group/nand_group.sv \
+            --top-module nand_group rtl/group/*.sv \
             tb/tb_group.cpp -CFLAGS "-O1 -std=c++20 -I$PWD/sim -DTB_UNITS=16" -o tb_group
           ./obj_group/tb_group | tee tbg.log
           grep -q "ALL TESTS PASSED" tbg.log
+
+      - name: RTL testbench (group of 32 hierarchical units)
+        run: |
+          verilator --cc --exe --build -j 2 -O2 -Wno-fatal -Wno-lint -Wno-style --Mdir obj_group_hier -GUNITS=32 -GHIER=1 \
+            --top-module nand_group rtl/group/*.sv \
+            tb/tb_group_hier.cpp -CFLAGS "-O1 -std=c++20 -I$PWD/sim -DTB_UNITS=32" -o tb_group_hier
+          ./obj_group_hier/tb_group_hier | tee tbgh.log
+          grep -q "ALL TESTS PASSED" tbgh.log

@@ -2,6 +2,7 @@
 // Build: g++ -std=c++20 -O2 -Isim sim/tests/sim_tests.cpp -o sim_tests
 #include "isa_lifter.hpp"
 #include "group_mapper.hpp"
+#include "group_mapper_hier.hpp"
 #include "nand_executor.hpp"
 #include "netlist_loader.hpp"
 #include <cstdint>
@@ -246,6 +247,40 @@ int main() {
         check(refused, "a program larger than the group is refused");
     }
     std::printf("unit groups:             %d tests\n", tests - before);
+
+    // 8. Groups of hierarchical units (16-entry windows): compiler and cycle model.
+    before = tests;
+    for (uint32_t units : {32u, 256u}) {
+        const int nadd = units == 32 ? 1 : 8;   // 8 adders: 35% of a 256-unit group
+        std::vector<NandInst> prog;
+        std::vector<std::vector<uint64_t>> sums;
+        std::vector<std::pair<uint64_t, uint64_t>> ab;
+        uint64_t next = 1u << 20;
+        for (int k = 0; k < nadd; ++k) {
+            std::vector<uint64_t> A(64), B(64);
+            for (int i = 0; i < 64; ++i) { A[size_t(i)] = uint64_t(k * 200 + i); B[size_t(i)] = uint64_t(k * 200 + 64 + i); }
+            sums.push_back(MultiIsaLifter::emit_cla_adder(prog, 1, A, B, 100000, [&] { return next++; }));
+            ab.push_back({rng(), rng()});
+        }
+        auto val = [&](uint64_t x) -> uint8_t {
+            if (x == 100000) return 0;
+            const uint64_t k = x / 200, i = x % 200;
+            return uint8_t(i < 64 ? (ab[k].first >> i) & 1 : (ab[k].second >> (i - 64)) & 1);
+        };
+        group_hier::Params prm;
+        prm.units = units;
+        const auto m = group_hier::map_program(prog, val, prm);
+        const auto res = group_hier::run_model(m);
+        for (int k = 0; k < nadd; ++k) {
+            uint64_t got = 0;
+            for (int i = 0; i < 64; ++i) {
+                const auto [u, g] = m.gate_of.at(sums[size_t(k)][size_t(i)]);
+                got |= uint64_t(res.gval[u][g]) << i;
+            }
+            check(got == ab[size_t(k)].first + ab[size_t(k)].second, "adder on " + std::to_string(units) + " hierarchical units");
+        }
+    }
+    std::printf("hierarchical unit groups: %d tests\n", tests - before);
 
     std::printf("total: %d tests, %d failures\n", tests, fails);
     return fails ? 1 : 0;

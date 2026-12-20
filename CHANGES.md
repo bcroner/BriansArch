@@ -1,5 +1,21 @@
 # BriansArch changes
 
+## Hierarchical units: 16 one-cycle choices per gate
+
+* `rtl/group/nand_unit_hier.sv`: 16 clusters of 16 gates; each gate operand
+  chooses among a 16-entry window; other clusters +1 cycle, inputs +1, other
+  units +2 (+2 per relay hop). `nand_group.sv` takes `HIER = 1` to use it.
+  Lints clean at 32 and 256 units.
+* `sim/group_mapper_hier.hpp`: compiler (unit assignment, cluster packing,
+  ports, relays, Beneš routing) and cycle model.
+* `tb/tb_group_hier.cpp`: the RTL at 32 units: 64-bit adder, random circuits,
+  process ownership; exact and cycle-exact. Both group testbenches now reset
+  and write only nonzero configuration words, and read results 32 at a time.
+* `sim/tests/sim_tests.cpp`: adders on 32 and 256 hierarchical units.
+* The size estimate for crossbar units is corrected: with the 512 shared
+  bits, each operand selector has 930 sources, so a 256-unit group is about
+  0.86 billion transistors (it was given as about half a billion).
+
 ## Groups of interconnected 256-NAND units
 
 * `rtl/group/`: crossbar unit, Beneš network and group (256 units, 65,536

@@ -1,3 +1,6 @@
+// HIER = 0: crossbar units (nand_unit_xbar.sv); HIER = 1: hierarchical units
+// (nand_unit_hier.sv: 16-source windows, more cycles to reach farther gates).
+//
 // A group of UNITS crossbar NAND units (256 in the architecture: 65,536 NAND
 // gates) joined by a Beneš network, so any gate can feed any other gate of
 // the group, and all of them work on one process.
@@ -24,7 +27,8 @@ module nand_group #(
     parameter int unsigned GATES = 256,
     parameter int unsigned P     = 128,
     parameter int unsigned D     = 32,
-    parameter int unsigned SH    = 512
+    parameter int unsigned SH    = 512,
+    parameter int unsigned HIER  = 0
 )(
     input  logic        clk,
     input  logic        rst_n,
@@ -86,14 +90,25 @@ module nand_group #(
 
     for (genvar u = 0; u < int'(UNITS); u++) begin : g_unit
         wire sel_w = allowed && cfg_addr[31:24] == 8'd0 && 32'(cfg_addr[23:16]) == u;
-        nand_unit_xbar #(.GATES(GATES), .P(P), .D(D), .SH(SH)) u_unit (
-            .clk(clk), .rst_n(rst_n),
-            .cfg_we(sel_w), .cfg_addr(cfg_addr[15:0]), .cfg_data(cfg_data), .go(go),
-            .sh_val(sh_val), .sh_vld(sh_vld),
-            .net_in_val(nout_val[u * P +: P]), .net_in_vld(nout_vld[u * P +: P]),
-            .net_out_val(nin_val[u * P +: P]), .net_out_vld(nin_vld[u * P +: P]),
-            .rd_addr(rd_addr[15:0]), .rd_data(unit_rd[u]), .done(unit_done[u])
-        );
+        if (HIER != 0) begin : g_hier
+            nand_unit_hier #(.D(D), .P(P), .SH(SH)) u_unit (
+                .clk(clk), .rst_n(rst_n),
+                .cfg_we(sel_w), .cfg_addr(cfg_addr[15:0]), .cfg_data(cfg_data), .go(go),
+                .sh_val(sh_val), .sh_vld(sh_vld),
+                .net_in_val(nout_val[u * P +: P]), .net_in_vld(nout_vld[u * P +: P]),
+                .net_out_val(nin_val[u * P +: P]), .net_out_vld(nin_vld[u * P +: P]),
+                .rd_addr(rd_addr[15:0]), .rd_data(unit_rd[u]), .done(unit_done[u])
+            );
+        end else begin : g_xbar
+            nand_unit_xbar #(.GATES(GATES), .P(P), .D(D), .SH(SH)) u_unit (
+                .clk(clk), .rst_n(rst_n),
+                .cfg_we(sel_w), .cfg_addr(cfg_addr[15:0]), .cfg_data(cfg_data), .go(go),
+                .sh_val(sh_val), .sh_vld(sh_vld),
+                .net_in_val(nout_val[u * P +: P]), .net_in_vld(nout_vld[u * P +: P]),
+                .net_out_val(nin_val[u * P +: P]), .net_out_vld(nin_vld[u * P +: P]),
+                .rd_addr(rd_addr[15:0]), .rd_data(unit_rd[u]), .done(unit_done[u])
+            );
+        end
     end
 
     assign done = &unit_done;

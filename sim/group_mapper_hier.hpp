@@ -9,7 +9,9 @@
 // units as the crossbar-unit compiler does (sim/group_mapper.hpp: spread
 // evenly, next to their operands, which keeps the network routable), then
 // inside each unit orders the gates so each output's cone stays together,
-// packs the 16 clusters under the window, import and export limits,
+// packs the 16 clusters under the window, import and export limits (a gate
+// that fits no cluster of its unit spills to the units holding its operands,
+// then to the nearest units with room),
 // allocates the unit ports and routes the group
 // network (sim/group_mapper.hpp's Beneš router). When the unit holding a
 // value has no network output left, a unit that already receives the value
@@ -53,7 +55,7 @@ struct Mapping {
     std::unordered_map<uint64_t, std::pair<uint32_t, uint32_t>> gate_of;   // written bit -> (unit, gate)
     uint32_t clusters_used = 0, units_used = 0;
     uint32_t local_reads = 0, cluster_reads = 0, unit_reads = 0, input_reads = 0;   // operand reads by level
-    uint32_t max_netin = 0, max_netout = 0;
+    uint32_t max_netin = 0, max_netout = 0, spilled = 0;   // spilled: gates placed outside the unit first chosen
 
     std::vector<std::pair<uint32_t, uint32_t>> config_writes() const {
         std::vector<std::pair<uint32_t, uint32_t>> w;
@@ -303,8 +305,24 @@ inline Mapping map_program(const std::vector<NandInst>& prog, const std::functio
             if (cl[x].gates.empty() && try_place(i, x, true)) { open[u] = x; placed = true; }
         for (uint32_t x = u * C; !placed && x < (u + 1) * C; ++x)   // any cluster of the unit with room
             if (try_place(i, x, true)) placed = true;
-        if (!placed) throw MapError("gate " + std::to_string(i) + " fits in no cluster of unit " + std::to_string(u) +
-                                    " (window, import, export or port limits)");
+        if (!placed) {
+            // spill: the units holding its operands, then the nearest units, each
+            // first through its open cluster, then any cluster with room
+            std::vector<uint32_t> cand;
+            for (uint64_t a : {prog[i].l_addr, prog[i].r_addr}) {
+                auto w = writer.find(a);
+                if (w != writer.end()) cand.push_back(uint32_t(cluster_of[w->second]) / C);
+            }
+            for (uint32_t d = 1; d < U; ++d) { cand.push_back((u + d) % U); cand.push_back((u + U - d) % U); }
+            for (uint32_t v : cand) {
+                if (v == u) continue;
+                if (try_place(i, open[v], true)) { placed = true; }
+                for (uint32_t x = v * C; !placed && x < (v + 1) * C; ++x)
+                    if (try_place(i, x, true)) { placed = true; if (cl[x].gates.size() == 1) open[v] = x; }
+                if (placed) { ++m.spilled; break; }
+            }
+        }
+        if (!placed) throw MapError("gate " + std::to_string(i) + " fits in no cluster of the group (window, import, export or port limits)");
     }
 
     // ---- configuration

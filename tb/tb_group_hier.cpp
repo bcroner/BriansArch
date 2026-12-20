@@ -18,11 +18,15 @@
 #include <cstdio>
 #include <memory>
 #include <random>
+#include <vector>
 
 using namespace brians_arch;
 
 #ifndef TB_UNITS
 #define TB_UNITS 32
+#endif
+#ifndef TB_E
+#define TB_E 16   // exports per cluster: must match the group's HE parameter
 #endif
 
 static std::unique_ptr<Vnand_group> top;
@@ -53,7 +57,7 @@ static uint32_t run(uint16_t pid, uint32_t limit = 100000) {
     return UINT32_MAX;
 }
 
-static group_hier::Params make_prm() { group_hier::Params p; p.units = TB_UNITS; return p; }
+static group_hier::Params make_prm() { group_hier::Params p; p.units = TB_UNITS; p.E = TB_E; return p; }
 static const group_hier::Params kPrm = make_prm();
 
 // A new program: reset the group (all configuration 0), claim it again and
@@ -137,9 +141,9 @@ int main(int argc, char** argv) {
     // 2. random circuits
     {
         struct Case { uint32_t n, global_pct; };
-        // sizes that fit 32 hierarchical units (see README: about 45% of the gates
-        // for mostly local wiring, 35% with 20% long-distance wiring)
-        const Case cases[] = {{64, 20}, {700, 20}, {2500, 20}, {2000, 2}, {3500, 2}};
+        // sizes that fit 32 hierarchical units (see README: about 55% of the gates
+        // for mostly local wiring, about 30% with 20% long-distance wiring)
+        const std::vector<Case> cases = {{64, 20}, {700, 20}, {2500, 20}, {2000, 2}, {4500, 2}};
         for (auto [n, gp] : cases)
             for (int t = 0; t < 3; ++t) {
                 std::vector<NandInst> prog;

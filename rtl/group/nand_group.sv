@@ -28,7 +28,8 @@ module nand_group #(
     parameter int unsigned P     = 128,
     parameter int unsigned D     = 32,
     parameter int unsigned SH    = 512,
-    parameter int unsigned HIER  = 0
+    parameter int unsigned HIER  = 0,
+    parameter int unsigned HE    = 16    // hierarchical units: exports per cluster (16 or 12)
 )(
     input  logic        clk,
     input  logic        rst_n,
@@ -91,7 +92,7 @@ module nand_group #(
     for (genvar u = 0; u < int'(UNITS); u++) begin : g_unit
         wire sel_w = allowed && cfg_addr[31:24] == 8'd0 && 32'(cfg_addr[23:16]) == u;
         if (HIER != 0) begin : g_hier
-            nand_unit_hier #(.D(D), .P(P), .SH(SH)) u_unit (
+            nand_unit_hier #(.D(D), .P(P), .SH(SH), .E(HE)) u_unit (
                 .clk(clk), .rst_n(rst_n),
                 .cfg_we(sel_w), .cfg_addr(cfg_addr[15:0]), .cfg_data(cfg_data), .go(go),
                 .sh_val(sh_val), .sh_vld(sh_vld),

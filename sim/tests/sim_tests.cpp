@@ -251,7 +251,7 @@ int main() {
     // 8. Groups of hierarchical units (16-entry windows): compiler and cycle model.
     before = tests;
     for (uint32_t units : {32u, 256u}) {
-        const int nadd = units == 32 ? 1 : 8;   // 8 adders: 35% of a 256-unit group
+        const int nadd = units == 32 ? 1 : 15;   // 15 adders: 66% of a 256-unit group (some gates spill to other units)
         std::vector<NandInst> prog;
         std::vector<std::vector<uint64_t>> sums;
         std::vector<std::pair<uint64_t, uint64_t>> ab;

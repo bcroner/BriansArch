@@ -1,5 +1,20 @@
 # BriansArch changes
 
+## Hierarchical units: spilling, and the switch measured
+
+* `sim/group_mapper_hier.hpp`: a gate that fits no cluster of its unit spills
+  to the units holding its operands, then to the nearest units with room. A
+  256-unit group now fits 15 64-bit adders (was 8), and random circuits of
+  mostly local wiring up to about 4,500 gates on 32 units (was about 3,500).
+* `sim/tests/hier_bench.cpp` (built by CMake as `hier_bench`): capacity and
+  size for exports per cluster and network ports per unit. A two-stage unit
+  switch with shared lanes was tried and dropped: at the lane count adders
+  need it costs as much as the crossbar.
+* `nand_group.sv`: `HE` sets the hierarchical units' exports per cluster
+  (16, or 12 for 9% fewer transistors with mostly local programs).
+* `tb/tb_group_hier.cpp`: random circuits up to 4,500 gates; `TB_E` matches `HE`.
+* `sim/tests/sim_tests.cpp`: 15 adders on 256 hierarchical units.
+
 ## Hierarchical units: 16 one-cycle choices per gate
 
 * `rtl/group/nand_unit_hier.sv`: 16 clusters of 16 gates; each gate operand

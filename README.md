@@ -74,12 +74,16 @@ also drives the unit's 128 network ports. Valid flags travel through every
 register, so the whole group still works on one process with the same
 dataflow rule. The compiler (`sim/group_mapper_hier.hpp`) assigns units as
 for crossbar units, packs each unit's clusters under the window, import and
-export limits, and routes the network, using relays when needed.
+export limits, and routes the network, using relays when needed. A gate that
+fits no cluster of its unit spills to the units holding its operands, then to
+the nearest units with room, instead of failing the whole program: up to 13
+adders this moves only a handful of gates, and it nearly doubles what fits.
 
 Tested on the RTL at 32 units (`tb/tb_group_hier.cpp`; every gate checked
 against the dataflow simulator, every cycle count against the model): a
-64-bit adder (24 additions, 53 cycles), random circuits up to 3,500 gates,
-process ownership. The full 256-unit group lints clean.
+64-bit adder (24 additions, 53 cycles), random circuits up to 4,500 gates,
+process ownership. The full 256-unit group lints clean, and the simulator
+tests run 15 adders on it.
 
 | per 256-unit group (65,536 gates) | crossbar units | hierarchical units |
 |---|---|---|
@@ -87,15 +91,43 @@ process ownership. The full 256-unit group lints clean.
 | flip-flops | 2.4 million | 2.7 million |
 | transistors, roughly | 0.86 billion | 0.30 billion |
 | 256 groups | ~219 billion (two-die package) | ~78 billion (one die) |
-| 64-bit adders that fit (compiler + model) | 18 (79% of the gates), 28 cycles | 8 (35%), 53 cycles |
-| random, mostly local wiring | the whole group | about 45% |
-| adder gates per billion transistors | about 60,000 | about 77,000 |
+| 64-bit adders that fit (compiler + model) | 18 (79% of the gates), 28 cycles | 15 (66%), 53-58 cycles |
+| random, mostly local wiring | the whole group | about 55% |
+| random, 20% long-distance wiring | the whole group | about 35% |
+| adder gates per billion transistors | about 60,000 | about 142,000 |
 
 The 16-entry windows cut the operand selectors from 476,000 to 7,700
-multiplexers per unit; most of what remains (74%) is the unit switch. Per
-transistor the hierarchical unit holds about 1.3 times as many gates of
-these programs, at about twice the latency. The compiler packs clusters
-greedily; better packing would raise the fraction of gates used.
+multiplexers per unit. Per transistor the hierarchical unit now holds about
+2.3 times as many adder gates as the crossbar unit, and about 1.5 times as
+many gates of mostly local random circuits, at about twice the latency.
+
+### Making the unit switch cheaper
+
+The unit switch (256 outputs, each choosing among 450 inputs) is 74% of a
+hierarchical unit. `sim/tests/hier_bench.cpp` measures each option with the
+compiler and model (64-bit adders on 256 units; size at 6 transistors per
+2-to-1 multiplexer and 24 per flip-flop):
+
+| unit switch | transistors per group | adders | adders per billion transistors |
+|---|---|---|---|
+| crossbar, 16 exports per cluster (default) | 0.304 billion | 15 | 49 |
+| crossbar, 12 exports per cluster (`HE = 12`) | 0.276 billion | 15 | 54 |
+| crossbar, 8 exports per cluster | 0.247 billion | 14 | 57 |
+| two stages through 128 shared lanes | 0.270 billion | 11 | 41 |
+| crossbar, 64 network ports per unit | 0.224 billion | 8 | 36 |
+
+A two-stage switch does not pay: a busy unit sends about 150-200 different
+values through its switch, and a two-stage switch with that many lanes costs
+as much as the crossbar. Halving the network ports starves the adders of
+connections between units. Fewer exports per cluster narrows the switch at
+no cost for adders, but a cluster whose gates are read from many other
+clusters runs out of exports: with 12, random circuits with 20%
+long-distance wiring fail to map now and then from about 1,500 gates on 32
+units (with 16, every one up to 2,500 gates fits). So 16 stays the default, and `nand_group #(.HIER(1), .HE(12))`
+(`Params::E = 12` in the compiler) is the cheaper choice for mostly local
+programs.
+
+    cmake -S . -B build && cmake --build build && ./build/hier_bench 16 128
 
     verilator --cc --exe --build -O2 -Wno-fatal -Wno-lint -Wno-style --Mdir obj_group_hier -GUNITS=32 -GHIER=1 \
       --top-module nand_group rtl/group/*.sv tb/tb_group_hier.cpp \
